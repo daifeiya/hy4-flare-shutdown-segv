@@ -1,5 +1,7 @@
 # Hy4-Flash SM89 TP4 Shutdown SEGV — Root Cause, Workaround, and Validation
 
+English | [简体中文](README.zh-CN.md)
+
 This repository documents a reproducible shutdown `SIGSEGV` in the Hy4-Flash SM89 TP4 deployment (Flare v0.7.10), the root cause in the closed-source NVIDIA user-mode driver `libcuda.so.615.71.09`, a minimal standalone CUDA Driver API reproducer, a Flare-side workaround patch, and the validation/deployment evidence for that patch.
 
 ## Summary
@@ -44,6 +46,7 @@ Why A1 was chosen over alternatives (B1/B2/B3/C1/C2/D): [`docs/fix.md`](docs/fix
 
 | Path | Contents |
 |---|---|
+| [`README.zh-CN.md`](README.zh-CN.md) | Simplified Chinese translation of this README |
 | [`docs/root-cause-analysis.md`](docs/root-cause-analysis.md) | Technical root cause, pointer chains, crash offsets, ruled-out hypotheses, environment |
 | [`docs/timeline.md`](docs/timeline.md) | 2026-12-23 → 2026-12-25 discovery, root cause, matrix, patch, validation, deployment |
 | [`docs/fix.md`](docs/fix.md) | A1 design, changed files, patch application/build instructions, A1 vs B/C/D matrix |
