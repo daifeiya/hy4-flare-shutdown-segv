@@ -1,0 +1,3 @@
+* text=auto eol=lf
+# Preserve exact exported patch bytes (mixed CRLF/LF in original artifact).
+patch/*.patch -text

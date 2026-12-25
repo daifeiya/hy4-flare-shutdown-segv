@@ -1,0 +1,174 @@
+--- a/helios/src/cuda.rs
++++ b/helios/src/cuda.rs
+@@ -1032,6 +1032,17 @@
+         self.allocate_host(nbytes, 3)
+     }
+ 
++    /// Allocate a mapped host buffer owned by `context`, which is current only
++    /// for the allocation call. The buffer is freed under that same context.
++    pub(crate) fn mapped_host_buffer_on(
++        &self,
++        context: usize,
++        nbytes: usize,
++    ) -> Result<PinnedHost> {
++        // SAFETY: the model owns `context` for the lifetime of this buffer.
++        unsafe { self.driver.with_context(context, || self.allocate_host(nbytes, 3)) }
++    }
++
+     fn allocate_host(&self, nbytes: usize, flags: u32) -> Result<PinnedHost> {
+         let mut ctx: Handle = std::ptr::null_mut();
+         self.driver
+--- a/helios/src/engram.rs
++++ b/helios/src/engram.rs
+@@ -808,13 +808,16 @@
+ 
+ struct Staging {
+     data: PinnedHost,
+-    ready: PinnedHost,
++    // One readiness word per waiting rank, each owned by that rank's execution context.
++    ready: Vec<PinnedHost>,
+     error: Mutex<Option<Error>>,
+ }
+ 
+ impl Staging {
+     fn signal(&self, generation: u32) {
+-        unsafe { &*(self.ready.address() as *const AtomicU32) }.store(generation, Ordering::Release);
++        for ready in &self.ready {
++            unsafe { &*(ready.address() as *const AtomicU32) }.store(generation, Ordering::Release);
++        }
+     }
+ }
+ 
+@@ -2935,6 +2938,7 @@
+         ranks: usize,
+         max_tokens: usize,
+         context: usize,
++        rank_contexts: &[usize],
+         device: i32,
+         pin_cpu_base: Option<usize>,
+         prefetch: bool,
+@@ -2946,6 +2950,7 @@
+             ranks,
+             max_tokens,
+             context,
++            rank_contexts,
+             device,
+             prepared.stats,
+             pin_cpu_base,
+@@ -2989,7 +2994,17 @@
+             #[cfg(target_os = "linux")]
+             None,
+         )?;
+-        Self::attach_readers(prepared, ranks, max_tokens, context, device, None, prefetch)
++        let rank_contexts = vec![context; ranks];
++        Self::attach_readers(
++            prepared,
++            ranks,
++            max_tokens,
++            context,
++            &rank_contexts,
++            device,
++            None,
++            prefetch,
++        )
+     }
+ 
+     #[allow(clippy::too_many_arguments)]
+@@ -2999,6 +3014,7 @@
+         ranks: usize,
+         max_tokens: usize,
+         context: usize,
++        rank_contexts: &[usize],
+         device: i32,
+         stats: Arc<Stats>,
+         pin_cpu_base: Option<usize>,
+@@ -3007,6 +3023,9 @@
+         if ranks == 0 || ranks > 16 || max_tokens == 0 || readers.len() != index.tables.len() {
+             return Err("invalid embedding delivery geometry".into());
+         }
++        if rank_contexts.len() != ranks {
++            return Err("invalid embedding delivery rank contexts".into());
++        }
+         let storage_scope = storage_scope_for_readers(&index.tables, &readers, prefetch);
+         let stream = Stream::open(context, device)?;
+         let mut layers = Vec::new();
+@@ -3020,12 +3039,23 @@
+             let lanes = if per_rank { ranks } else { 1 };
+             let staging_bytes = table.staging_payload_bytes(max_tokens)?;
+             let mut staging = Vec::with_capacity(lanes);
+-            for _ in 0..lanes {
++            for lane in 0..lanes {
++                // A per-rank lane is only waited by its own rank; a shared lane is
++                // waited by every rank, so each waiter gets its own owned word.
++                let ready_contexts: &[usize] = if per_rank {
++                    &rank_contexts[lane..lane + 1]
++                } else {
++                    rank_contexts
++                };
+                 let mut frames = Vec::with_capacity(STAGING_FRAMES);
+                 for _ in 0..STAGING_FRAMES {
++                    let ready = ready_contexts
++                        .iter()
++                        .map(|&ctx| stream.mapped_host_buffer_on(ctx, 4))
++                        .collect::<Result<Vec<_>>>()?;
+                     frames.push(Staging {
+                         data: stream.mapped_host_buffer(staging_bytes)?,
+-                        ready: stream.mapped_host_buffer(4)?,
++                        ready,
+                         error: Mutex::new(None),
+                     });
+                 }
+@@ -3390,15 +3420,21 @@
+         };
+         for (i, table) in binding.shared.index.tables.iter().enumerate() {
+             let stream = Stream::open(manifest.context, manifest.device)?;
+-            let lane = if binding.shared.layers[i].per_rank {
++            let layer = &binding.shared.layers[i];
++            let lane = if layer.per_rank {
+                 binding.rank
+             } else {
+                 0
+             };
+             let mut flags = [0; STAGING_FRAMES];
+             let mut mapped_data = [0; STAGING_FRAMES];
+-            for (frame, staging) in binding.shared.layers[i].staging[lane].iter().enumerate() {
+-                flags[frame] = stream.mapped_address(&staging.ready)?;
++            for (frame, staging) in layer.staging[lane].iter().enumerate() {
++                let ready = if layer.per_rank {
++                    &staging.ready[0]
++                } else {
++                    &staging.ready[binding.rank]
++                };
++                flags[frame] = stream.mapped_address(ready)?;
+                 if map_data {
+                     mapped_data[frame] = stream.mapped_address(&staging.data)?;
+                 }
+--- a/helios/src/engram/prepared.rs
++++ b/helios/src/engram/prepared.rs
+@@ -328,6 +328,7 @@
+                 1,
+                 tokens,
+                 manifest.context,
++                &[manifest.context],
+                 manifest.device,
+                 stats,
+                 None,
+--- a/helios/src/runtime_core/model.rs
++++ b/helios/src/runtime_core/model.rs
+@@ -2383,11 +2383,16 @@
+                 for (ranks, tokens, prepared) in loaded_groups {
+                     let first = ranks[0];
+                     let pin_cpu_base = next_engram_cpu;
++                    let rank_contexts: Vec<usize> = ranks
++                        .iter()
++                        .map(|&local| model.ranks[local].execution_context() as usize)
++                        .collect();
+                     let shared = crate::engram::Shared::attach_readers(
+                         prepared,
+                         ranks.len(),
+                         tokens,
+                         model.ranks[first].context as usize,
++                        &rank_contexts,
+                         devices[first],
+                         Some(pin_cpu_base),
+                         embedding_table_prefetch,
